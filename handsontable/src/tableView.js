@@ -139,6 +139,27 @@ class TableView {
   #mouseDownLastPos = null;
 
   /**
+   * Cache for column width calculations to reduce redundant computation
+   * 
+   * @type {Map<number, number>}
+   */
+  #columnWidthCache = new Map();
+
+  /**
+   * Flag to track when column width cache needs to be invalidated
+   * 
+   * @type {boolean}
+   */
+  #columnWidthCacheInvalidated = true;
+
+  /**
+   * Stores frequently accessed column indexes to reduce search operations
+   * 
+   * @type {Map<string, number>}
+   */
+  #columnIndexCache = new Map();
+
+  /**
    * @param {Hanstontable} hotInstance Instance of {@link Handsontable}.
    */
   constructor(hotInstance) {
@@ -164,6 +185,11 @@ class TableView {
         this.adjustElementsSize();
       }
 
+      // Invalidate column width cache when rendering with force full render
+      if (this.hot.forceFullRender) {
+        this.#invalidateColumnWidthCache();
+      }
+
       this._wt.draw(!this.hot.forceFullRender);
 
       this.#updateScrollbarClassNames();
@@ -175,12 +201,53 @@ class TableView {
   }
 
   /**
+   * Invalidates the column width cache when columns or their widths change
+   * 
+   * @private
+   */
+  #invalidateColumnWidthCache() {
+    this.#columnWidthCacheInvalidated = true;
+    this.#columnWidthCache.clear();
+    this.#columnIndexCache.clear();
+  }
+
+  /**
+   * Gets cached column width or calculates it if not cached
+   * 
+   * @param {number} column Column index
+   * @returns {number} Column width
+   * @private
+   */
+  #getColumnWidth(column) {
+    if (this.#columnWidthCacheInvalidated) {
+      return this._wt.wtTable.getColumnWidth(column);
+    }
+
+    if (!this.#columnWidthCache.has(column)) {
+      const width = this._wt.wtTable.getColumnWidth(column);
+      this.#columnWidthCache.set(column, width);
+      return width;
+    }
+
+    return this.#columnWidthCache.get(column);
+  }
+
+  /**
    * Adjust overlays elements size and master table size.
    */
   adjustElementsSize() {
     if (this.hot.isRenderSuspended()) {
       this.postponedAdjustElementsSize = true;
     } else {
+      // Check if dimensions have changed before invalidating cache
+      const [width, height] = this.getLastSize();
+      const currentWidth = this.hot.rootElement.offsetWidth;
+      const currentHeight = this.hot.rootElement.offsetHeight;
+      
+      if (width !== currentWidth || height !== currentHeight) {
+        this.#invalidateColumnWidthCache();
+      }
+      
       this._wt.wtOverlays.adjustElementsSize();
     }
   }
@@ -1518,8 +1585,15 @@ class TableView {
    * @param {number} height The table height.
    */
   setLastSize(width, height) {
-    this.#lastWidth = width;
-    this.#lastHeight = height;
+    const [lastWidth, lastHeight] = this.getLastSize();
+    
+    if (lastWidth !== width || lastHeight !== height) {
+      this.#lastWidth = width;
+      this.#lastHeight = height;
+      
+      // If the dimensions change, invalidate the column width cache
+      this.#invalidateColumnWidthCache();
+    }
   }
 
   /**
@@ -1921,6 +1995,62 @@ class TableView {
   destroy() {
     this._wt.destroy();
     this.eventManager.destroy();
+  }
+
+  /**
+   * Helper function to retrieve column index from the cache or calculate it
+   * 
+   * @param {string} cacheKey - Unique key for the column index
+   * @param {Function} calculateFn - Function to calculate index if not cached
+   * @returns {number} Column index
+   * @private
+   */
+  #getCachedColumnIndex(cacheKey, calculateFn) {
+    if (!this.#columnIndexCache.has(cacheKey)) {
+      const index = calculateFn();
+      this.#columnIndexCache.set(cacheKey, index);
+      return index;
+    }
+    
+    return this.#columnIndexCache.get(cacheKey);
+  }
+
+  /**
+   * Get first rendered visible column index.
+   *
+   * @returns {number} Returns -1 if no columns are rendered.
+   */
+  getFirstRenderedVisualColumn() {
+    const cacheKey = 'firstRenderedVisualColumn';
+    
+    return this.#getCachedColumnIndex(cacheKey, () => {
+      const wt = this._wt;
+      
+      if (!wt.drawn) {
+        return -1;
+      }
+      
+      return wt.wtViewport.getFirstRenderedColumn();
+    });
+  }
+
+  /**
+   * Get last rendered visible column index.
+   *
+   * @returns {number} Returns -1 if no columns are rendered.
+   */
+  getLastRenderedVisualColumn() {
+    const cacheKey = 'lastRenderedVisualColumn';
+    
+    return this.#getCachedColumnIndex(cacheKey, () => {
+      const wt = this._wt;
+      
+      if (!wt.drawn) {
+        return -1;
+      }
+      
+      return wt.wtViewport.getLastRenderedColumn();
+    });
   }
 }
 

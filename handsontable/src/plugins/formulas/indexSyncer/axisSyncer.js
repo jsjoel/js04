@@ -60,6 +60,20 @@ class AxisSyncer {
    * @type {Array<number>}
    */
   #removedIndexes = [];
+  /**
+   * Cache for HF index lookup from visual index to improve performance.
+   * 
+   * @private 
+   * @type {Map<number, number>}
+   */
+  #hfIndexCache = new Map();
+  /**
+   * Flag to track if the cache needs to be invalidated.
+   * 
+   * @private
+   * @type {boolean}
+   */
+  #cacheInvalidated = true;
 
   constructor(axis, indexMapper, indexSyncer) {
     this.#axis = axis;
@@ -93,6 +107,39 @@ class AxisSyncer {
   }
 
   /**
+   * Invalidate the HF index cache when indexes change.
+   *
+   * @private
+   */
+  #invalidateCache() {
+    this.#cacheInvalidated = true;
+    this.#hfIndexCache.clear();
+  }
+
+  /**
+   * Build the HF index cache for improved performance.
+   *
+   * @private
+   */
+  #buildCache() {
+    if (!this.#cacheInvalidated) {
+      return;
+    }
+    
+    const indexesSequence = this.#indexMapper.getIndexesSequence();
+    const notTrimmedIndexes = this.#indexMapper.getNotTrimmedIndexes();
+    
+    this.#hfIndexCache.clear();
+    
+    for (let visualIndex = 0; visualIndex < notTrimmedIndexes.length; visualIndex++) {
+      const hfIndex = indexesSequence.indexOf(notTrimmedIndexes[visualIndex]);
+      this.#hfIndexCache.set(visualIndex, hfIndex);
+    }
+    
+    this.#cacheInvalidated = false;
+  }
+
+  /**
    * Gets corresponding HyperFormula index for particular visual index. It's respecting the idea that HF's engine
    * is fed also with trimmed indexes (business requirements for formula result calculation also for trimmed elements).
    *
@@ -100,10 +147,19 @@ class AxisSyncer {
    * @returns {number}
    */
   getHfIndexFromVisualIndex(visualIndex) {
-    const indexesSequence = this.#indexMapper.getIndexesSequence();
-    const notTrimmedIndexes = this.#indexMapper.getNotTrimmedIndexes();
-
-    return indexesSequence.indexOf(notTrimmedIndexes[visualIndex]);
+    // Use cached result if available
+    if (!this.#cacheInvalidated) {
+      const cachedIndex = this.#hfIndexCache.get(visualIndex);
+      
+      if (cachedIndex !== undefined) {
+        return cachedIndex;
+      }
+    }
+    
+    // Rebuild cache if needed
+    this.#buildCache();
+    
+    return this.#hfIndexCache.get(visualIndex) ?? -1;
   }
 
   /**
@@ -115,19 +171,26 @@ class AxisSyncer {
   syncMoves(moves) {
     const NUMBER_OF_MOVED_INDEXES = 1;
     const SYNC_MOVE_METHOD_NAME = `move${toUpperCaseFirst(this.#axis)}s`;
+    const engine = this.#indexSyncer.getEngine();
+    const sheetId = this.#indexSyncer.getSheetId();
+    
+    // Group moves to reduce the number of engine operations
+    if (moves.length > 0) {
+      engine.batch(() => {
+        moves.forEach((move) => {
+          const moveToTheSamePosition = move.from !== move.to;
+          // Moving from left to right (or top to bottom) to a line (drop index) right after already moved element.
+          const anotherMoveWithoutEffect = move.from + 1 !== move.to;
 
-    this.#indexSyncer.getEngine().batch(() => {
-      moves.forEach((move) => {
-        const moveToTheSamePosition = move.from !== move.to;
-        // Moving from left to right (or top to bottom) to a line (drop index) right after already moved element.
-        const anotherMoveWithoutEffect = move.from + 1 !== move.to;
-
-        if (moveToTheSamePosition && anotherMoveWithoutEffect) {
-          this.#indexSyncer.getEngine()[SYNC_MOVE_METHOD_NAME](this.#indexSyncer.getSheetId(), move.from,
-            NUMBER_OF_MOVED_INDEXES, move.to);
-        }
+          if (moveToTheSamePosition && anotherMoveWithoutEffect) {
+            engine[SYNC_MOVE_METHOD_NAME](sheetId, move.from, NUMBER_OF_MOVED_INDEXES, move.to);
+          }
+        });
       });
-    });
+      
+      // Cache will need to be rebuilt after moves
+      this.#invalidateCache();
+    }
   }
 
   /**
@@ -144,6 +207,9 @@ class AxisSyncer {
 
     this.#movedIndexes = movedVisualIndexes.map(index => this.getHfIndexFromVisualIndex(index));
     this.#finalIndex = this.getHfIndexFromVisualIndex(visualFinalIndex);
+    
+    // Cache will need to be rebuilt after moves
+    this.#invalidateCache();
   }
 
   /**
@@ -165,7 +231,6 @@ class AxisSyncer {
 
     if (this.#indexSyncer.getSheetId() === null) {
       this.#indexSyncer.getPostponeAction(() => this.syncMoves(calculatedMoves));
-
     } else {
       this.syncMoves(calculatedMoves);
     }
@@ -193,7 +258,6 @@ class AxisSyncer {
 
         if (this.#axis === 'row') {
           sizeForAxis = sheetDimensions.height;
-
         } else {
           sizeForAxis = sheetDimensions.width;
         }
@@ -209,9 +273,17 @@ class AxisSyncer {
 
         this.#indexSyncer.getEngine()[SYNC_ORDER_CHANGE_METHOD_NAME](this.#indexSyncer.getSheetId(),
           relativeTransformation);
+          
+        // Cache will need to be rebuilt after sequence changes
+        this.#invalidateCache();
       }
 
-      this.#indexesSequence = newSequence;
+      if (this.#indexesSequence.length !== newSequence.length || 
+          !this.#indexesSequence.every((val, idx) => val === newSequence[idx])) {
+        this.#indexesSequence = newSequence;
+        // Invalidate cache whenever sequence changes
+        this.#invalidateCache();
+      }
     };
   }
 
@@ -220,6 +292,7 @@ class AxisSyncer {
    */
   init() {
     this.#indexesSequence = this.#indexMapper.getIndexesSequence();
+    this.#invalidateCache();
   }
 }
 

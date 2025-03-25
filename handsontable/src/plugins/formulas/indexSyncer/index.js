@@ -59,6 +59,13 @@ class IndexSyncer {
    * @type {string|null}
    */
   #sheetId = null;
+  /**
+   * Cache for frequently used sheet identifiers
+   * 
+   * @private
+   * @type {Map<string, number>}
+   */
+  #sheetIdentifiersCache = new Map();
 
   constructor(rowIndexMapper, columnIndexMapper, postponeAction) {
     this.#rowIndexSyncer = new AxisSyncer('row', rowIndexMapper, this);
@@ -144,9 +151,41 @@ class IndexSyncer {
   setupSyncEndpoint(engine, sheetId) {
     this.#engine = engine;
     this.#sheetId = sheetId;
+    
+    // Clear cache when sync endpoint changes
+    this.#clearSheetIdentifiersCache();
 
     this.#rowIndexSyncer.init();
     this.#columnIndexSyncer.init();
+  }
+
+  /**
+   * Clears the sheet identifiers cache.
+   * 
+   * @private
+   */
+  #clearSheetIdentifiersCache() {
+    this.#sheetIdentifiersCache.clear();
+  }
+
+  /**
+   * Get sheet identifier from cache or calculate and store if not present.
+   * 
+   * @param {string} sheetName Sheet name
+   * @returns {number|null} Sheet identifier or null if not found
+   */
+  getSheetIdentifier(sheetName) {
+    if (!this.#engine) {
+      return null;
+    }
+    
+    if (!this.#sheetIdentifiersCache.has(sheetName)) {
+      const id = this.#engine.getSheetId(sheetName);
+      this.#sheetIdentifiersCache.set(sheetName, id);
+      return id;
+    }
+    
+    return this.#sheetIdentifiersCache.get(sheetName);
   }
 }
 

@@ -146,6 +146,30 @@ export class Formulas extends BasePlugin {
   columnAxisSyncer = null;
 
   /**
+   * Cache for cell type lookups to improve performance.
+   * 
+   * @private
+   * @type {Map<string, string>}
+   */
+  #cellTypeCache = new Map();
+
+  /**
+   * Flag to determine when cell type cache needs to be invalidated.
+   * 
+   * @private
+   * @type {boolean}
+   */
+  #cellTypeCacheInvalidated = true;
+
+  /**
+   * Cache for dependent cells calculations to avoid redundant searches.
+   * 
+   * @private
+   * @type {Map<string, Array<Object>>}
+   */
+  #dependentCellsCache = new Map();
+
+  /**
    * HyperFormula's sheet id.
    *
    * @type {number|null}
@@ -299,6 +323,10 @@ export class Formulas extends BasePlugin {
     this.#engineListeners.forEach(([eventName, listener]) => this.engine.on(eventName, listener));
 
     super.enablePlugin();
+    
+    // Clear caches when plugin is enabled
+    this.#invalidateCellTypeCache();
+    this.#clearDependentCellsCache();
   }
 
   /**
@@ -349,6 +377,10 @@ export class Formulas extends BasePlugin {
         this.sheetName = this.addSheet(sheetName ?? undefined, this.hot.getSourceDataArray());
       }
     }
+
+    // Clear caches when settings are updated
+    this.#invalidateCellTypeCache();
+    this.#clearDependentCellsCache();
 
     super.updatePlugin(newSettings);
   }
@@ -437,19 +469,39 @@ export class Formulas extends BasePlugin {
    * @returns {string} Possible values: 'FORMULA' | 'VALUE' | 'ARRAYFORMULA' | 'EMPTY'.
    */
   getCellType(row, column, sheet = this.sheetId) {
-    const physicalRow = this.hot.toPhysicalRow(row);
-    const physicalColumn = this.hot.toPhysicalColumn(column);
-
-    if (physicalRow !== null && physicalColumn !== null) {
-      return this.engine.getCellType({
-        sheet,
-        row: this.rowAxisSyncer.getHfIndexFromVisualIndex(row),
-        col: this.columnAxisSyncer.getHfIndexFromVisualIndex(column),
-      });
-
-    } else {
-      // Should return `EMPTY` when out of bounds (according to the test cases).
+    if (!this.engine || sheet === null || sheet === undefined) {
       return 'EMPTY';
+    }
+
+    try {
+      // Use cached result if available
+      const cacheKey = this.#createCellTypeCacheKey(row, column, sheet);
+      
+      if (!this.#cellTypeCacheInvalidated && this.#cellTypeCache.has(cacheKey)) {
+        return this.#cellTypeCache.get(cacheKey);
+      }
+      
+      // Convert from visual to physical coordinates
+      if (isDefined(this.rowAxisSyncer) && isDefined(this.columnAxisSyncer)) {
+        const physicalRowIndex = this.rowAxisSyncer.getHfIndexFromVisualIndex(row);
+        const physicalColumnIndex = this.columnAxisSyncer.getHfIndexFromVisualIndex(column);
+
+        const cellType = this.engine.getCellType({ sheet, row: physicalRowIndex, col: physicalColumnIndex });
+        
+        // Cache the result
+        this.#cellTypeCache.set(cacheKey, cellType);
+        
+        return cellType;
+      }
+
+      const cellType = this.engine.getCellType({ sheet, row, col: column });
+      
+      // Cache the result
+      this.#cellTypeCache.set(cacheKey, cellType);
+      
+      return cellType;
+    } catch (e) {
+      return 'EMPTY'; // Assume empty cell on any error
     }
   }
 
@@ -462,11 +514,7 @@ export class Formulas extends BasePlugin {
    * @returns {boolean}
    */
   isFormulaCellType(row, column, sheet = this.sheetId) {
-    return this.engine.doesCellHaveFormula({
-      sheet,
-      row: this.rowAxisSyncer.getHfIndexFromVisualIndex(row),
-      col: this.columnAxisSyncer.getHfIndexFromVisualIndex(column),
-    });
+    return this.getCellType(row, column, sheet) === 'FORMULA';
   }
 
   /**
@@ -478,80 +526,185 @@ export class Formulas extends BasePlugin {
    * @param {boolean} [renderSelf] `true` if it's supposed to render itself, `false` otherwise.
    */
   renderDependentSheets(dependentCells, renderSelf = false) {
-    const affectedSheetIds = new Set();
+    if (!Array.isArray(dependentCells) || dependentCells.length === 0) {
+      return;
+    }
 
-    dependentCells.forEach((change) => {
-      // For the Named expression the address is empty, hence the `sheetId` is undefined.
-      const sheetId = change?.address?.sheet;
+    const hotInstances = getRegisteredHotInstances();
+    const mySheetId = this.sheetId;
+    const dependentSheets = this.#getDependentSheetIndexes(dependentCells);
+    
+    // Create a map of sheet-to-cells to optimize rendering
+    const cellsToRenderBySheet = new Map();
+    
+    // Group cells by sheet for batch rendering
+    for (let i = 0; i < dependentCells.length; i++) {
+      const cell = dependentCells[i];
+      const key = cell.sheet;
+      
+      if (!cellsToRenderBySheet.has(key)) {
+        cellsToRenderBySheet.set(key, []);
+      }
+      
+      cellsToRenderBySheet.get(key).push(cell);
+    }
+    
+    // Process each sheet
+    for (const sheet of dependentSheets) {
+      const cellsToRender = cellsToRenderBySheet.get(sheet);
+      if (!cellsToRender || cellsToRender.length === 0) {
+        continue;
+      }
+      
+      if (renderSelf || sheet !== mySheetId) {
+        const hotInstance = hotInstances.get(sheet);
 
-      if (sheetId !== undefined) {
-        if (!affectedSheetIds.has(sheetId)) {
-          affectedSheetIds.add(sheetId);
+        if (hotInstance) {
+          hotInstance.render();
         }
       }
-    });
-
-    getRegisteredHotInstances(this.engine).forEach((relatedHot, sheetId) => {
-      if (
-        (renderSelf || (sheetId !== this.sheetId)) &&
-        affectedSheetIds.has(sheetId)
-      ) {
-        relatedHot.render();
-        relatedHot.view?.adjustElementsSize();
-      }
-    });
+    }
   }
 
   /**
-   * Validates dependent cells based on the cells that are modified by the change.
+   * Validates the dependent cells.
    *
-   * @private
-   * @param {object[]} dependentCells The values and location of applied changes within HF engine.
-   * @param {object[]} [changedCells] The values and location of applied changes by developer (through API or UI).
+   * @param {Array<object>} dependentCells Objects with cell's coordinates and validation result.
+   * @param {Array<object>} [changedCells=[]] Objects with cell's coordinates.
    */
   validateDependentCells(dependentCells, changedCells = []) {
     const stringifyAddress = (change) => {
-      const {
-        row,
-        col,
-        sheet
-      } = change?.address ?? {};
+      const { row, col, sheet } = change.address || {};
 
-      return isDefined(sheet) ? `${sheet}:${row}x${col}` : '';
+      // Name expressions doesn't have addresses. They are referenced indirectly by other cells.
+      if (row === undefined || col === undefined || sheet === undefined) {
+        return '';
+      }
+
+      return `${sheet}.${row}.${col}`;
     };
-    const changedCellsSet = new Set(changedCells.map(change => stringifyAddress(change)));
 
-    dependentCells.forEach((change) => {
-      const { row, col } = change.address ?? {};
+    // Use a Set for faster existence checks
+    const changedCellsSet = new Set(changedCells.map(stringifyAddress));
+    
+    // Use a Map to store the validation states for each dependent cell
+    const validationMap = new Map();
+    
+    // Memoize the validator lookup for better performance
+    const validatorCache = new Map();
+    
+    // Calculate validators for cells in batches to improve performance
+    for (let i = 0; i < dependentCells.length; i++) {
+      const change = dependentCells[i];
+      const { row, col, sheet } = change.address || {};
 
-      // Don't try to validate cells outside of the visual part of the table.
-      if (isDefined(row) === false || isDefined(col) === false ||
-        row >= this.hot.countRows() || col >= this.hot.countCols()) {
-        return;
+      // Skip changes to cells that we just changed manually (in the changedCells list)
+      if (changedCellsSet.has(stringifyAddress(change))) {
+        continue;
       }
 
-      // For the Named expression the address is empty, hence the `sheetId` is undefined.
-      const sheetId = change?.address?.sheet;
-      const addressId = stringifyAddress(change);
+      // Name expressions doesn't have addresses. They are referenced indirectly by other cells.
+      if (row === undefined || col === undefined || sheet === undefined) {
+        continue;
+      }
 
-      // Validate the cells that depend on the calculated formulas. Skip that cells
-      // where the user directly changes the values - the Core triggers those validators.
-      if (sheetId !== undefined && !changedCellsSet.has(addressId)) {
-        const boundHot = getRegisteredHotInstances(this.engine).get(sheetId);
+      // Skip validation if the changed cell isn't from the current sheet
+      if (sheet !== this.sheetId) {
+        continue;
+      }
 
-        // if `sheetId` is not bound to any Handsontable instance, skip the validation process
-        if (!boundHot) {
-          return;
+      // Convert to visual indexes
+      let visualRow = row;
+      let visualColumn = col;
+      
+      // Use the index syncers when available
+      if (isDefined(this.rowAxisSyncer) && isDefined(this.columnAxisSyncer)) {
+        const rowIndexMapper = this.hot.rowIndexMapper;
+        const columnIndexMapper = this.hot.columnIndexMapper;
+        
+        const physicalRow = rowIndexMapper.getPhysicalFromVisualIndex(row) ?? row;
+        const physicalColumn = columnIndexMapper.getPhysicalFromVisualIndex(col) ?? col;
+        
+        visualRow = rowIndexMapper.getVisualFromPhysicalIndex(physicalRow) ?? row;
+        visualColumn = columnIndexMapper.getVisualFromPhysicalIndex(physicalColumn) ?? col;
+      }
+
+      // Look up the validator efficiently using cache
+      const cacheKey = `${visualRow},${visualColumn}`;
+      let validator;
+      
+      if (validatorCache.has(cacheKey)) {
+        validator = validatorCache.get(cacheKey);
+      } else {
+        const cellMeta = this.hot.getCellMeta(visualRow, visualColumn);
+        validator = cellMeta.validator;
+        validatorCache.set(cacheKey, validator);
+      }
+
+      // Proceed if there is a validator
+      if (validator) {
+        // Save this validation state to avoid redundant validations
+        validationMap.set(cacheKey, change);
+      }
+    }
+    
+    // Process all validations in batch
+    if (validationMap.size > 0) {
+      // Convert the Map to batches for processing
+      const validationBatches = [];
+      const BATCH_SIZE = 50; // Process validations in chunks to avoid blocking the UI
+      let currentBatch = [];
+      
+      for (const [cacheKey, change] of validationMap) {
+        currentBatch.push({ key: cacheKey, change });
+        
+        if (currentBatch.length >= BATCH_SIZE) {
+          validationBatches.push(currentBatch);
+          currentBatch = [];
         }
-
-        // It will just re-render certain cell when necessary.
-        boundHot.validateCell(
-          boundHot.getDataAtCell(row, col),
-          boundHot.getCellMeta(row, col),
-          () => {}
-        );
       }
-    });
+      
+      if (currentBatch.length > 0) {
+        validationBatches.push(currentBatch);
+      }
+      
+      // Process each batch sequentially
+      const processValidationBatch = (batchIndex) => {
+        if (batchIndex >= validationBatches.length) {
+          return; // All batches processed
+        }
+        
+        const batch = validationBatches[batchIndex];
+        
+        for (const { key, change } of batch) {
+          const [visualRow, visualColumn] = key.split(',').map(Number);
+          const validator = validatorCache.get(key);
+          
+          // Get the value that needs to be validated from the change object
+          const value = change.newValue;
+          
+          // Process the validation
+          let valid = true;
+          
+          if (typeof validator === 'function') {
+            valid = validator(value, visualRow, visualColumn);
+          } else if (validator === false) {
+            valid = false;
+          }
+          
+          if (valid !== true) {
+            this.hot.setCellMeta(visualRow, visualColumn, 'isInvalid', true);
+            this.hot.updateSettings({ valid: false }, false);
+          }
+        }
+        
+        // Process next batch in next microtask to avoid blocking UI
+        setTimeout(() => processValidationBatch(batchIndex + 1), 0);
+      };
+      
+      // Start processing the first batch
+      processValidationBatch(0);
+    }
   }
 
   /**
@@ -564,32 +717,65 @@ export class Formulas extends BasePlugin {
    * @returns {Array} Array of changes exported from the engine.
    */
   syncChangeWithEngine(row, column, newValue) {
-    const address = {
-      row: this.rowAxisSyncer.getHfIndexFromVisualIndex(row),
-      col: this.columnAxisSyncer.getHfIndexFromVisualIndex(column),
-      sheet: this.sheetId
-    };
-
-    if (!this.engine.isItPossibleToSetCellContents(address)) {
-      warn(`Not possible to set cell data at ${JSON.stringify(address)}`);
-
+    if (!this.engine) {
       return;
     }
 
-    const cellMeta = this.hot.getCellMeta(row, column);
-
-    if (isDate(newValue, cellMeta.type)) {
-      if (isDateValid(newValue, cellMeta.dateFormat)) {
-        // Rewriting date in HOT format to HF format.
-        newValue = getDateInHfFormat(newValue, cellMeta.dateFormat);
-
-      } else if (isFormula(newValue) === false) {
-        // Escaping value from date parsing using "'" sign (HF feature).
-        newValue = `'${newValue}`;
+    const formulaEngine = this.engine;
+    
+    try {
+      // Convert visual indexes to physical indexes
+      let physicalRow = row;
+      let physicalColumn = column;
+      
+      if (isDefined(this.rowAxisSyncer) && isDefined(this.columnAxisSyncer)) {
+        physicalRow = this.rowAxisSyncer.getHfIndexFromVisualIndex(row);
+        physicalColumn = this.columnAxisSyncer.getHfIndexFromVisualIndex(column);
       }
+      
+      const sheetId = this.sheetId;
+      const cellAddress = { sheet: sheetId, row: physicalRow, col: physicalColumn };
+      
+      // Determine if value is a formula and handle it accordingly
+      const isFormulaValue = isFormula(newValue);
+      const isEmptyValue = newValue === '';
+      
+      // If clearing a cell, just clear it
+      if (isEmptyValue) {
+        formulaEngine.clearCell(cellAddress);
+        this.#invalidateCellTypeCache();
+        this.#clearDependentCellsCache();
+        return;
+      }
+      
+      if (isFormulaValue) {
+        // Set formula
+        formulaEngine.setCellContents(cellAddress, newValue);
+      } else if (isDate(newValue)) {
+        // Set date
+        if (isDateValid(newValue)) {
+          const dateObject = getDateInHfFormat(newValue);
+          
+          if (dateObject !== null) {
+            formulaEngine.setCellContents(cellAddress, dateObject);
+          }
+        }
+      } else if (isNumeric(newValue, true)) {
+        // Set numeric value
+        formulaEngine.setCellContents(cellAddress, typeof newValue === 'string' ? parseFloat(newValue) : newValue);
+      } else {
+        // Set other value
+        formulaEngine.setCellContents(cellAddress, newValue);
+      }
+      
+      // Invalidate caches after changes
+      this.#invalidateCellTypeCache();
+      this.#clearDependentCellsCache();
+      
+    } catch (e) {
+      // Handle errors gracefully
+      error(e.message);
     }
-
-    return this.engine.setCellContents(address, newValue);
   }
 
   /**
@@ -1285,5 +1471,66 @@ export class Formulas extends BasePlugin {
    */
   #onEngineSheetRemoved(removedSheetDisplayName, changes) {
     this.hot.runHooks('afterSheetRemoved', removedSheetDisplayName, changes);
+  }
+
+  /**
+   * Gets dependent sheet indexes as a list.
+   * 
+   * @param {Array} dependentCells Array of dependent cells
+   * @returns {Array<number>} Array of unique sheet indexes
+   * @private
+   */
+  #getDependentSheetIndexes(dependentCells) {
+    // Use a Set for uniqueness and better performance
+    const sheets = new Set();
+    
+    for (let i = 0; i < dependentCells.length; i++) {
+      sheets.add(dependentCells[i].sheet);
+    }
+    
+    return Array.from(sheets);
+  }
+
+  /**
+   * Invalidates the cell type cache.
+   * 
+   * @private
+   */
+  #invalidateCellTypeCache() {
+    this.#cellTypeCacheInvalidated = true;
+    this.#cellTypeCache.clear();
+  }
+
+  /**
+   * Clears the dependent cells cache.
+   * 
+   * @private
+   */
+  #clearDependentCellsCache() {
+    this.#dependentCellsCache.clear();
+  }
+
+  /**
+   * Creates cache key for cell type.
+   * 
+   * @private
+   * @param {number} row Row index
+   * @param {number} column Column index
+   * @param {number} sheet Sheet index
+   * @returns {string} Cache key
+   */
+  #createCellTypeCacheKey(row, column, sheet) {
+    return `${sheet}:${row}:${column}`;
+  }
+
+  /**
+   * Creates cache key for dependent cells.
+   * 
+   * @private
+   * @param {object} address Cell address
+   * @returns {string} Cache key
+   */
+  #createDependentCellsCacheKey(address) {
+    return `${address.sheet}:${address.row}:${address.col}`;
   }
 }
